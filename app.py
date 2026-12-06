@@ -561,11 +561,62 @@ def restart_collected_dependents(dependents, updated_name):
 
 # --- Background Worker ---
 
+def normalize_repo(name):
+    """Strip tag/digest and implicit Docker Hub prefixes from an image reference."""
+    repo = name.split('@', 1)[0]
+    last = repo.rsplit('/', 1)[-1]
+    if ':' in last:
+        repo = repo.rsplit(':', 1)[0]
+    for prefix in ('docker.io/', 'index.docker.io/'):
+        if repo.startswith(prefix):
+            repo = repo[len(prefix):]
+    if repo.startswith('library/'):
+        repo = repo[len('library/'):]
+    return repo
+
+def cleanup_own_old_images():
+    """Remove dangling images left behind by previous self-updates.
+
+    A self-update replaces this container, so the old-image cleanup after the
+    update never runs. On startup, remove unused dangling images of our own
+    repository (only when 'remove_old_images' is enabled).
+    """
+    if not client or not load_config().get('remove_old_images', False):
+        return
+    try:
+        current_hostname = socket.gethostname()
+        own = next(
+            (c for c in client.containers.list()
+             if c.attrs.get('Config', {}).get('Hostname', '') == current_hostname),
+            None
+        )
+        if not own:
+            return
+        own_repo = normalize_repo(own.attrs.get('Config', {}).get('Image', ''))
+        if not own_repo:
+            return
+
+        used_ids = {c.attrs.get('Image') for c in client.containers.list(all=True)}
+        for img in client.images.list(filters={'dangling': True}):
+            if img.id in used_ids:
+                continue
+            repos = {normalize_repo(d) for d in (img.attrs.get('RepoDigests') or [])}
+            if own_repo not in repos:
+                continue
+            try:
+                client.images.remove(img.id)
+                logger.info(f"Removed old image {img.id.split(':')[-1][:12]} left behind by a previous self-update")
+            except Exception as e:
+                logger.warning(f"Could not remove old image {img.id.split(':')[-1][:12]}: {e}")
+    except Exception as e:
+        logger.warning(f"Startup cleanup of old self-update images failed: {e}")
+
 def background_worker():
     """
     Runs in a separate thread. Checks config and performs updates if enabled.
     """
     logger.info(f"Docker Update Commander version {APP_VERSION} - background worker started.")
+    cleanup_own_old_images()
     last_check_time = 0
 
     while True:
