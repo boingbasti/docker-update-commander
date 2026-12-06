@@ -196,6 +196,40 @@ def capture_pinned_macs(container_name):
         logger.warning(f"Could not read MAC addresses of '{container_name}': {e}")
     return pinned
 
+def connect_with_endpoint_settings(network, container, endpoint, mac_address=None):
+    """Attach a container to a network with its previous endpoint settings.
+
+    Only addresses from IPAMConfig are reused: those were configured explicitly
+    (e.g. ipv4_address in compose). Dynamically assigned addresses are rejected
+    by Docker on networks without a user-configured subnet. If the full
+    configuration fails, fall back to a plain connect so the container is not
+    left without network.
+    """
+    ipam = endpoint.get('IPAMConfig') or {}
+    connect_kwargs = {
+        'ipv4_address': ipam.get('IPv4Address') or None,
+        'ipv6_address': ipam.get('IPv6Address') or None,
+        'aliases': endpoint.get('Aliases') or None,
+        'driver_opt': endpoint.get('DriverOpts') or None,
+        'mac_address': mac_address or None,
+    }
+    # Degrade step by step: full settings, then without MAC, then defaults only
+    attempts = [
+        connect_kwargs,
+        {**connect_kwargs, 'mac_address': None},
+        {'aliases': connect_kwargs['aliases']},
+    ]
+    for i, kwargs in enumerate(attempts):
+        if i > 0 and kwargs == attempts[i - 1]:
+            continue
+        try:
+            network.connect(container, **kwargs)
+            return i == 0
+        except Exception as e:
+            if i == len(attempts) - 1:
+                raise
+            logger.error(f"Could not attach '{container.name}' to '{network.name}' with {kwargs}: {e} - retrying with fewer settings")
+
 def restore_pinned_macs(container_name, pinned):
     """Reattach networks whose fixed MAC was lost during recreation (requires a short restart)."""
     if not pinned:
@@ -209,26 +243,37 @@ def restore_pinned_macs(container_name, pinned):
         }
         if not lost:
             return
-
-        logger.info(f"Restoring fixed MAC address of '{container_name}' on {list(lost)} (container restarts once)")
-        container.stop()
-        for net_name, mac in lost.items():
-            endpoint = networks[net_name]
-            ipam = endpoint.get('IPAMConfig') or {}
-            network = client.networks.get(net_name)
-            network.disconnect(container, force=True)
-            network.connect(
-                container,
-                ipv4_address=ipam.get('IPv4Address') or None,
-                ipv6_address=ipam.get('IPv6Address') or None,
-                aliases=endpoint.get('Aliases') or None,
-                driver_opt=endpoint.get('DriverOpts') or None,
-                mac_address=mac,
-            )
-        container.start()
-        logger.info(f"Restored fixed MAC address of '{container_name}': {lost}")
     except Exception as e:
-        logger.error(f"Could not restore MAC address of '{container_name}': {e}")
+        logger.error(f"Could not inspect '{container_name}' for MAC restoration: {e}")
+        return
+
+    logger.info(f"Restoring fixed MAC address of '{container_name}' on {list(lost)} (container restarts once)")
+    try:
+        container.stop()
+    except Exception as e:
+        logger.error(f"Could not stop '{container_name}' for MAC restoration: {e}")
+        return
+
+    restored = True
+    try:
+        for net_name, mac in lost.items():
+            try:
+                network = client.networks.get(net_name)
+                network.disconnect(container, force=True)
+                if not connect_with_endpoint_settings(network, container, networks[net_name], mac):
+                    restored = False
+            except Exception as e:
+                restored = False
+                logger.error(f"Could not restore MAC address of '{container_name}' on '{net_name}': {e}")
+    finally:
+        # Never leave the container stopped, even if reattaching failed
+        try:
+            container.start()
+        except Exception as e:
+            logger.error(f"Could not start '{container_name}' after MAC restoration: {e}")
+
+    if restored:
+        logger.info(f"Restored fixed MAC address of '{container_name}': {lost}")
 
 def trigger_updater_engine(container_name, old_image_id=None):
     """Triggers the external updater engine (Watchtower)."""
@@ -415,15 +460,13 @@ def recreate_with_local_image(container_name):
     # reassign automatically — capture it so it survives the recreation.
     networks = container.attrs.get('NetworkSettings', {}).get('Networks', {}) or {}
     fixed_network = None
-    fixed_ipv4 = None
-    fixed_ipv6 = None
+    fixed_endpoint = None
     fixed_mac = None
     if not is_container_network and network_mode not in ('', 'default', 'bridge'):
         net_info = networks.get(network_mode)
         if net_info:
             fixed_network = network_mode
-            fixed_ipv4 = net_info.get('IPAddress') or None
-            fixed_ipv6 = net_info.get('GlobalIPv6Address') or None
+            fixed_endpoint = net_info
             # Since API 1.44 a fixed MAC (compose mac_address) lives on the
             # network endpoint, not in Config — preserve it like the fixed IP.
             fixed_mac = net_info.get('MacAddress') or None
@@ -455,16 +498,14 @@ def recreate_with_local_image(container_name):
             bridge_net.disconnect(new_container, force=True)
 
         network = client.networks.get(fixed_network)
-        connect_kwargs = {}
-        if fixed_ipv4:
-            connect_kwargs['ipv4_address'] = fixed_ipv4
-        if fixed_ipv6:
-            connect_kwargs['ipv6_address'] = fixed_ipv6
-        if fixed_mac:
-            connect_kwargs['mac_address'] = fixed_mac
-        network.connect(new_container, **connect_kwargs)
-        new_container.start()
-        logger.info(f"Recreated '{container_name}' on network '{fixed_network}' with fixed IP {fixed_ipv4 or fixed_ipv6} and MAC {fixed_mac}")
+        try:
+            connect_with_endpoint_settings(network, new_container, fixed_endpoint, fixed_mac)
+        finally:
+            # The old container is already gone — always start the new one
+            new_container.start()
+        new_container.reload()
+        endpoint = new_container.attrs.get('NetworkSettings', {}).get('Networks', {}).get(fixed_network, {})
+        logger.info(f"Recreated '{container_name}' on network '{fixed_network}' with IP {endpoint.get('IPAddress') or endpoint.get('GlobalIPv6Address')} and MAC {endpoint.get('MacAddress')}")
     else:
         if not is_container_network and network_mode not in ('', 'default', 'bridge'):
             run_kwargs['network_mode'] = network_mode
