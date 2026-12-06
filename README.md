@@ -17,7 +17,7 @@ It provides a safe, modern, and user-friendly interface to manage container upda
 * **Cleanup Option:** Automatically remove replaced images after an update to keep your host clean.
 * **Dependent Container Restart:** Automatically restarts containers that share their network with an updated container (e.g. containers routed through a VPN/WireGuard container).
 * **Production Ready:** Built on **Alpine Linux** (~68MB) running on a robust **Gunicorn** WSGI server.
-* **Local Image Support:** Smartly detects local-only images to prevent update errors.
+* **Local Image Support:** Smartly detects local-only images to prevent update errors. Temporary registry problems (timeouts, rate limits) are reported as a failed check instead of being mistaken for local images.
 * **Sort & Control:** Sort containers by name or update status. **Stop** running checks anytime.
 
 ---
@@ -75,6 +75,7 @@ No complex environment variables needed! All logic settings are managed via the 
 ## ⚠️ Limitations
 
 * **Docker Compose Changes:** This tool updates the *Image Version*. If you change your `docker-compose.yml` structure (e.g., adding a new volume), you must redeploy the stack manually.
+* **No Built-in Authentication:** Anyone who can reach the web interface can control Docker on the host. Keep the port inside your LAN or put it behind a reverse proxy with authentication.
 
 ---
 

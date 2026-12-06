@@ -78,6 +78,28 @@ def get_image_name(container):
     except Exception as e:
         return "unknown"
 
+# Error fragments the registry/daemon returns when an image genuinely does not
+# exist remotely (locally built image, private repo without login, wrong tag).
+REGISTRY_MISSING_MARKERS = (
+    "manifest unknown",
+    "not found",
+    "repository does not exist",
+    "pull access denied",
+    "requested access to the resource is denied",
+    "unauthorized",
+    "invalid reference format",
+)
+
+def is_registry_missing_error(err):
+    """Returns True if a pull error means 'image not on registry', False for transient errors."""
+    if isinstance(err, docker.errors.NotFound):
+        return True
+    status = getattr(getattr(err, 'response', None), 'status_code', None)
+    if status in (401, 403, 404):
+        return True
+    message = str(getattr(err, 'explanation', None) or err).lower()
+    return any(marker in message for marker in REGISTRY_MISSING_MARKERS)
+
 def perform_single_check(container_id):
     """
     Performs the update check logic for a single container.
@@ -105,9 +127,15 @@ def perform_single_check(container_id):
         new_created = new_img.attrs.get('Created', 'Unknown')
         update_available = new_id != current_id
         
-    except (docker.errors.NotFound, docker.errors.APIError):
+    except docker.errors.APIError as e:
+        if not is_registry_missing_error(e):
+            # Transient registry/network problem (timeout, rate limit, 5xx, ...):
+            # do not misclassify the image as local, report the check as failed.
+            logger.warning(f"Registry check for '{image_name}' failed (transient error): {e}")
+            raise RuntimeError(f"Registry check failed: {e}") from e
+
         is_local = True
-        logger.info(f"Local detection: '{image_name}' not found on registry. Treating as local image.")
+        logger.info(f"Local detection: '{image_name}' not found on registry. Treating as local image. ({e})")
 
         # No registry to compare against, but a newer build with the same tag
         # may already sit in the local image cache (e.g. after a manual
@@ -436,6 +464,8 @@ def background_worker():
                 interval_seconds = interval_minutes * 60
                 
                 if (time.time() - last_check_time) >= interval_seconds:
+                    # Record the start time so the schedule does not drift by the cycle duration
+                    last_check_time = time.time()
                     logger.info("Background schedule: Starting check cycle...")
                     
                     try:
@@ -493,8 +523,7 @@ def background_worker():
                                         restart_collected_dependents(dependents, self_container.name)
                             except Exception as inner_e:
                                 logger.warning(f"Failed to process self container: {inner_e}")
-                        
-                        last_check_time = time.time()
+
                         logger.info("Background cycle finished.")
                         
                     except Exception as e:
