@@ -15,6 +15,10 @@ RUN pip install --no-cache-dir docker flask gunicorn
 COPY app.py .
 COPY templates ./templates
 
+# Release number shown in the dashboard and startup log (set via --build-arg VERSION=...)
+ARG VERSION=dev
+ENV APP_VERSION=${VERSION}
+
 # Expose the web port
 EXPOSE 5000
 

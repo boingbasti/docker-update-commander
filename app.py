@@ -41,7 +41,11 @@ except Exception as e:
     logger.error(f"Failed to connect to Docker Socket: {e}")
     client = None
 
-UPDATER_IMAGE = "containrrr/watchtower"
+# Release number baked in at build time (see Dockerfile ARG VERSION)
+APP_VERSION = os.environ.get("APP_VERSION", "dev")
+
+# Maintained Watchtower fork; the original containrrr/watchtower is unmaintained
+UPDATER_IMAGE = "nickfedor/watchtower"
 
 # --- Helper Functions ---
 
@@ -165,26 +169,89 @@ def perform_single_check(container_id):
         
     return result
 
+def ip_derived_mac(ip):
+    """Returns the legacy Docker MAC for an IPv4 address (02:42 + the four IP bytes)."""
+    try:
+        return "02:42:" + ":".join(f"{int(octet):02x}" for octet in ip.split('.'))
+    except (ValueError, AttributeError):
+        return None
+
+def capture_pinned_macs(container_name):
+    """Collect endpoint MACs that follow the legacy '02:42 + IP' scheme.
+
+    Docker >= 26 only generates random MACs, so a MAC matching this scheme was
+    set explicitly (e.g. compose mac_address). Watchtower treats such MACs as
+    engine-generated and drops them on recreation, so they must be restored.
+    """
+    pinned = {}
+    try:
+        container = client.containers.get(container_name)
+        networks = container.attrs.get('NetworkSettings', {}).get('Networks', {}) or {}
+        for net_name, endpoint in networks.items():
+            mac = (endpoint.get('MacAddress') or '').lower()
+            ip = endpoint.get('IPAddress')
+            if mac and ip and mac == ip_derived_mac(ip):
+                pinned[net_name] = mac
+    except Exception as e:
+        logger.warning(f"Could not read MAC addresses of '{container_name}': {e}")
+    return pinned
+
+def restore_pinned_macs(container_name, pinned):
+    """Reattach networks whose fixed MAC was lost during recreation (requires a short restart)."""
+    if not pinned:
+        return
+    try:
+        container = client.containers.get(container_name)
+        networks = container.attrs.get('NetworkSettings', {}).get('Networks', {}) or {}
+        lost = {
+            net_name: mac for net_name, mac in pinned.items()
+            if net_name in networks and (networks[net_name].get('MacAddress') or '').lower() != mac
+        }
+        if not lost:
+            return
+
+        logger.info(f"Restoring fixed MAC address of '{container_name}' on {list(lost)} (container restarts once)")
+        container.stop()
+        for net_name, mac in lost.items():
+            endpoint = networks[net_name]
+            ipam = endpoint.get('IPAMConfig') or {}
+            network = client.networks.get(net_name)
+            network.disconnect(container, force=True)
+            network.connect(
+                container,
+                ipv4_address=ipam.get('IPv4Address') or None,
+                ipv6_address=ipam.get('IPv6Address') or None,
+                aliases=endpoint.get('Aliases') or None,
+                driver_opt=endpoint.get('DriverOpts') or None,
+                mac_address=mac,
+            )
+        container.start()
+        logger.info(f"Restored fixed MAC address of '{container_name}': {lost}")
+    except Exception as e:
+        logger.error(f"Could not restore MAC address of '{container_name}': {e}")
+
 def trigger_updater_engine(container_name, old_image_id=None):
     """Triggers the external updater engine (Watchtower)."""
 
-    # 1. FIX: Ensure we have the LATEST Watchtower image to avoid old API clients
+    # Always use the latest updater image
     try:
         logger.info(f"Pulling latest updater image: {UPDATER_IMAGE}")
         client.images.pull(UPDATER_IMAGE)
     except Exception as e:
         logger.warning(f"Could not pull latest updater image, using local cache: {e}")
 
-    # 2. FIX: Force newer API version via Environment Variable
+    pinned_macs = capture_pinned_macs(container_name)
+
     client.containers.run(
         image=UPDATER_IMAGE,
         command=f"--run-once {container_name}",
         volumes={'/var/run/docker.sock': {'bind': '/var/run/docker.sock', 'mode': 'rw'}},
-        environment={'DOCKER_API_VERSION': '1.44'},  # Solves "client version 1.25 is too old"
         auto_remove=True
     )
 
-    # 3. Remove old image if setting is enabled
+    restore_pinned_macs(container_name, pinned_macs)
+
+    # Remove old image if setting is enabled
     remove_old_image_if_enabled(old_image_id, container_name)
 
 def remove_old_image_if_enabled(old_image_id, container_name):
@@ -350,12 +417,16 @@ def recreate_with_local_image(container_name):
     fixed_network = None
     fixed_ipv4 = None
     fixed_ipv6 = None
+    fixed_mac = None
     if not is_container_network and network_mode not in ('', 'default', 'bridge'):
         net_info = networks.get(network_mode)
         if net_info:
             fixed_network = network_mode
             fixed_ipv4 = net_info.get('IPAddress') or None
             fixed_ipv6 = net_info.get('GlobalIPv6Address') or None
+            # Since API 1.44 a fixed MAC (compose mac_address) lives on the
+            # network endpoint, not in Config — preserve it like the fixed IP.
+            fixed_mac = net_info.get('MacAddress') or None
 
     try:
         container.remove(force=True)
@@ -389,9 +460,11 @@ def recreate_with_local_image(container_name):
             connect_kwargs['ipv4_address'] = fixed_ipv4
         if fixed_ipv6:
             connect_kwargs['ipv6_address'] = fixed_ipv6
+        if fixed_mac:
+            connect_kwargs['mac_address'] = fixed_mac
         network.connect(new_container, **connect_kwargs)
         new_container.start()
-        logger.info(f"Recreated '{container_name}' on network '{fixed_network}' with fixed IP {fixed_ipv4 or fixed_ipv6}")
+        logger.info(f"Recreated '{container_name}' on network '{fixed_network}' with fixed IP {fixed_ipv4 or fixed_ipv6} and MAC {fixed_mac}")
     else:
         if not is_container_network and network_mode not in ('', 'default', 'bridge'):
             run_kwargs['network_mode'] = network_mode
@@ -451,7 +524,7 @@ def background_worker():
     """
     Runs in a separate thread. Checks config and performs updates if enabled.
     """
-    logger.info("Background worker started.")
+    logger.info(f"Docker Update Commander version {APP_VERSION} - background worker started.")
     last_check_time = 0
 
     while True:
@@ -542,7 +615,7 @@ worker_thread.start()
 
 @app.route('/')
 def index():
-    return render_template('index.html')
+    return render_template('index.html', version=APP_VERSION)
 
 @app.route('/api/settings', methods=['GET'])
 def get_settings():

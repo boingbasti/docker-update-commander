@@ -3,7 +3,7 @@
 A lightweight, self-hosted web dashboard to check and update your Docker containers.
 It provides a safe, modern, and user-friendly interface to manage container updates manually or automatically.
 
-> **Note:** This tool acts as a control center. It uses the industry-standard **[Watchtower](https://github.com/containrrr/watchtower)** engine internally to perform the actual container replacements safely and reliably.
+> **Note:** This tool acts as a control center. It uses the industry-standard **[Watchtower](https://github.com/nicholas-fedor/watchtower)** engine (actively maintained fork) internally to perform the actual container replacements safely and reliably.
 
 ---
 
@@ -19,6 +19,7 @@ It provides a safe, modern, and user-friendly interface to manage container upda
 * **Production Ready:** Built on **Alpine Linux** (~68MB) running on a robust **Gunicorn** WSGI server.
 * **Local Image Support:** Smartly detects local-only images to prevent update errors. Temporary registry problems (timeouts, rate limits) are reported as a failed check instead of being mistaken for local images.
 * **Sort & Control:** Sort containers by name or update status. **Stop** running checks anytime.
+* **Version Display:** The running release number is shown in the dashboard header and in the startup log.
 
 ---
 
@@ -40,6 +41,8 @@ services:
     environment:
       - TZ=Europe/Berlin
 ```
+
+> **Tip:** `latest` always points to the newest release. To pin a specific version, use its release number as tag, e.g. `boingbasti/update-commander:028`.
 
 ---
 
@@ -67,8 +70,8 @@ No complex environment variables needed! All logic settings are managed via the 
 ## 🛡️ How it works
 
 1.  **The Brain (This Tool):** The Python/Flask application connects to the Docker Socket to list containers and check for new image hashes on the registry (Docker Hub, GHCR, etc.).
-2.  **The Muscle (Watchtower):** When you trigger an update, this tool spawns a temporary, one-off `containrrr/watchtower` container.
-3.  **The Execution:** Watchtower pulls the new image, stops the old container, and recreates it with **exact** configuration (Ports, ENVs, Volumes) as before.
+2.  **The Muscle (Watchtower):** When you trigger an update, this tool spawns a temporary, one-off `nickfedor/watchtower` container.
+3.  **The Execution:** Watchtower pulls the new image, stops the old container, and recreates it with **exact** configuration (Ports, ENVs, Volumes) as before. Fixed IPs and fixed MAC addresses on named networks (e.g. macvlan) are preserved.
 
 ---
 
