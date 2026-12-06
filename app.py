@@ -46,6 +46,11 @@ APP_VERSION = os.environ.get("APP_VERSION", "dev")
 
 # Maintained Watchtower fork; the original containrrr/watchtower is unmaintained
 UPDATER_IMAGE = "nickfedor/watchtower"
+# Check the registry for a newer updater image at most this often; every
+# pull counts against Docker Hub rate limits even if nothing is downloaded.
+UPDATER_PULL_INTERVAL = 3600  # seconds
+UPDATER_LOCK = threading.Lock()
+UPDATER_LAST_PULL = 0.0
 
 # --- Helper Functions ---
 
@@ -275,15 +280,43 @@ def restore_pinned_macs(container_name, pinned):
     if restored:
         logger.info(f"Restored fixed MAC address of '{container_name}': {lost}")
 
+def ensure_updater_image():
+    """Make sure the updater image is available and reasonably fresh.
+
+    Pulls only if the image is missing locally or the last registry check is
+    older than UPDATER_PULL_INTERVAL, so a mass update doesn't hit the
+    registry once per container. If a newer image arrived, the outdated one
+    is cleaned up.
+    """
+    global UPDATER_LAST_PULL
+    with UPDATER_LOCK:
+        try:
+            previous_id = client.images.get(UPDATER_IMAGE).id
+        except docker.errors.ImageNotFound:
+            previous_id = None
+        except Exception as e:
+            logger.warning(f"Could not inspect local updater image: {e}")
+            previous_id = None
+
+        if previous_id and (time.time() - UPDATER_LAST_PULL) < UPDATER_PULL_INTERVAL:
+            return
+
+        try:
+            logger.info(f"Pulling latest updater image: {UPDATER_IMAGE}")
+            new_id = client.images.pull(UPDATER_IMAGE).id
+            UPDATER_LAST_PULL = time.time()
+        except Exception as e:
+            logger.warning(f"Could not pull latest updater image, using local cache: {e}")
+            return
+
+        if previous_id and new_id != previous_id:
+            logger.info(f"Updater image updated ({previous_id.split(':')[-1][:12]} -> {new_id.split(':')[-1][:12]})")
+            cleanup_old_updater_images()
+
 def trigger_updater_engine(container_name, old_image_id=None):
     """Triggers the external updater engine (Watchtower)."""
 
-    # Always use the latest updater image
-    try:
-        logger.info(f"Pulling latest updater image: {UPDATER_IMAGE}")
-        client.images.pull(UPDATER_IMAGE)
-    except Exception as e:
-        logger.warning(f"Could not pull latest updater image, using local cache: {e}")
+    ensure_updater_image()
 
     pinned_macs = capture_pinned_macs(container_name)
 
@@ -574,6 +607,31 @@ def normalize_repo(name):
         repo = repo[len('library/'):]
     return repo
 
+def remove_dangling_repo_images(repo, reason):
+    """Remove unused dangling images that belong to the given repository (via RepoDigests)."""
+    used_ids = {c.attrs.get('Image') for c in client.containers.list(all=True)}
+    for img in client.images.list(filters={'dangling': True}):
+        if img.id in used_ids:
+            continue
+        repos = {normalize_repo(d) for d in (img.attrs.get('RepoDigests') or [])}
+        if repo not in repos:
+            continue
+        short_id = img.id.split(':')[-1][:12]
+        try:
+            client.images.remove(img.id)
+            logger.info(f"Removed old image {short_id} ({repo}) {reason}")
+        except Exception as e:
+            logger.warning(f"Could not remove old image {short_id} ({repo}): {e}")
+
+def cleanup_old_updater_images():
+    """Remove outdated updater (Watchtower) images left behind after a newer one was pulled."""
+    if not client or not load_config().get('remove_old_images', False):
+        return
+    try:
+        remove_dangling_repo_images(normalize_repo(UPDATER_IMAGE), "replaced by a newer updater image")
+    except Exception as e:
+        logger.warning(f"Cleanup of old updater images failed: {e}")
+
 def cleanup_own_old_images():
     """Remove dangling images left behind by previous self-updates.
 
@@ -593,21 +651,8 @@ def cleanup_own_old_images():
         if not own:
             return
         own_repo = normalize_repo(own.attrs.get('Config', {}).get('Image', ''))
-        if not own_repo:
-            return
-
-        used_ids = {c.attrs.get('Image') for c in client.containers.list(all=True)}
-        for img in client.images.list(filters={'dangling': True}):
-            if img.id in used_ids:
-                continue
-            repos = {normalize_repo(d) for d in (img.attrs.get('RepoDigests') or [])}
-            if own_repo not in repos:
-                continue
-            try:
-                client.images.remove(img.id)
-                logger.info(f"Removed old image {img.id.split(':')[-1][:12]} left behind by a previous self-update")
-            except Exception as e:
-                logger.warning(f"Could not remove old image {img.id.split(':')[-1][:12]}: {e}")
+        if own_repo:
+            remove_dangling_repo_images(own_repo, "left behind by a previous self-update")
     except Exception as e:
         logger.warning(f"Startup cleanup of old self-update images failed: {e}")
 
@@ -617,6 +662,7 @@ def background_worker():
     """
     logger.info(f"Docker Update Commander version {APP_VERSION} - background worker started.")
     cleanup_own_old_images()
+    cleanup_old_updater_images()
     last_check_time = 0
 
     while True:

@@ -61,7 +61,7 @@ No complex environment variables needed! All logic settings are managed via the 
 
 * **Check Strategy:** Choose between *Manual Only*, *On Page Load*, or *Background Schedule*.
 * **Interval:** Set the background check frequency (in minutes).
-* **Cleanup:** Optionally remove the old image after each update. Images still used by running containers are kept automatically. Old dashboard images left behind by a self-update are removed on the next start.
+* **Cleanup:** Optionally remove the old image after each update. Images still used by running containers are kept automatically. Old dashboard images left behind by a self-update and outdated Watchtower images are removed as well.
 * **Restart Dependents:** Optionally restart containers that share their network with the updated container (useful for VPN/WireGuard setups).
 * **Auto-Update:** Enable auto-updates for *All* or *Selected Containers* (only available in Background mode).
 
